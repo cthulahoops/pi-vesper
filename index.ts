@@ -138,17 +138,8 @@ async function main() {
     });
 
     const joined = await client.getJoinedRoomMembers(roomId);
+
     console.log("room", { roomId, joined: joined.length });
-
-    if (joined.length !== 2) {
-      console.log("Room does not have 2 joined:", joined);
-      return;
-    }
-
-    if (content?.msgtype !== "m.text" || typeof content.body !== "string") {
-      console.log("Unexpected msgtype:", content);
-      return;
-    }
 
     seen.add(eventId);
 
@@ -195,51 +186,6 @@ async function main() {
   client.on("room.join", async (roomId) => {
     const joined = await client.getJoinedRoomMembers(roomId);
     console.log("room.join", { roomId, joined: joined.length });
-  });
-
-  client.on("room.encrypted_event", (roomId, event) => {
-    console.log("room.encrypted_event", {
-      roomId,
-      eventId: event?.event_id,
-      type: event?.type,
-      sender: event?.sender,
-      content: {
-        algorithm: event?.content?.algorithm,
-        deviceId: event?.content?.device_id,
-        sessionId: event?.content?.session_id,
-      },
-    });
-  });
-
-  client.on("room.decrypted_event", (roomId, event) => {
-    console.log("room.decrypted_event", {
-      roomId,
-      eventId: event?.event_id,
-      type: event?.type,
-      sender: event?.sender,
-      content: {
-        msgtype: event?.content?.msgtype,
-        body: event?.content?.body,
-      },
-    });
-  });
-
-  client.on("room.failed_decryption", (roomId, event, error) => {
-    console.log("room.failed_decryption", {
-      roomId,
-      eventId: event?.event_id,
-      type: event?.type,
-      sender: event?.sender,
-      content: {
-        algorithm: event?.content?.algorithm,
-        deviceId: event?.content?.device_id,
-        sessionId: event?.content?.session_id,
-      },
-      error:
-        error instanceof Error
-          ? { name: error.name, message: error.message }
-          : String(error),
-    });
   });
 
   client.on(
