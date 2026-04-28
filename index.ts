@@ -30,71 +30,6 @@ type TaskQueue<T> = {
 
 type AsyncTask = () => Promise<void>;
 
-function createTaskQueue<T>(worker: (item: T) => Promise<void>): TaskQueue<T> {
-  let tail: Promise<void> = Promise.resolve();
-
-  return {
-    push(item: T): Promise<void> {
-      tail = tail.then(() => worker(item));
-      return tail;
-    },
-
-    drain(): Promise<void> {
-      return tail;
-    },
-  };
-}
-
-function formatToolCall(
-  toolCall: Extract<
-    Extract<AgentMessage, { role: "assistant" }>["content"][number],
-    { type: "toolCall" }
-  >,
-) {
-  if (toolCall.name === "bash") {
-    const command =
-      typeof toolCall.arguments?.command === "string"
-        ? toolCall.arguments.command
-        : JSON.stringify(toolCall.arguments);
-    return `🔧 ${command}`;
-  }
-
-  if (toolCall.name === "read") {
-    const path =
-      typeof toolCall.arguments?.path === "string"
-        ? toolCall.arguments.path
-        : JSON.stringify(toolCall.arguments);
-    return `👀 ${path}`;
-  }
-
-  if (toolCall.name === "edit" || toolCall.name === "write") {
-    const path =
-      typeof toolCall.arguments?.path === "string"
-        ? toolCall.arguments.path
-        : JSON.stringify(toolCall.arguments);
-    return `✏️ ${path}`;
-  }
-
-  return `🔧 ${toolCall.name} ${JSON.stringify(toolCall.arguments)}`;
-}
-
-function formatAssistantText(
-  message: Extract<AgentMessage, { role: "assistant" }>,
-) {
-  const text = message.content
-    .filter(
-      (
-        block,
-      ): block is Extract<(typeof message.content)[number], { type: "text" }> =>
-        block.type === "text",
-    )
-    .map((block) => block.text)
-    .join("")
-    .trim();
-
-  return text || message.errorMessage;
-}
-
 async function main() {
   const config = (await Bun.file(".matrix-details").json()) as MatrixDetails;
   const homeserverUrl = config.home_server.startsWith("http")
@@ -294,6 +229,71 @@ async function main() {
       joined: joined.length,
     });
   }
+}
+
+function createTaskQueue<T>(worker: (item: T) => Promise<void>): TaskQueue<T> {
+  let tail: Promise<void> = Promise.resolve();
+
+  return {
+    push(item: T): Promise<void> {
+      tail = tail.then(() => worker(item));
+      return tail;
+    },
+
+    drain(): Promise<void> {
+      return tail;
+    },
+  };
+}
+
+function formatToolCall(
+  toolCall: Extract<
+    Extract<AgentMessage, { role: "assistant" }>["content"][number],
+    { type: "toolCall" }
+  >,
+) {
+  if (toolCall.name === "bash") {
+    const command =
+      typeof toolCall.arguments?.command === "string"
+        ? toolCall.arguments.command
+        : JSON.stringify(toolCall.arguments);
+    return `🔧 ${command}`;
+  }
+
+  if (toolCall.name === "read") {
+    const path =
+      typeof toolCall.arguments?.path === "string"
+        ? toolCall.arguments.path
+        : JSON.stringify(toolCall.arguments);
+    return `👀 ${path}`;
+  }
+
+  if (toolCall.name === "edit" || toolCall.name === "write") {
+    const path =
+      typeof toolCall.arguments?.path === "string"
+        ? toolCall.arguments.path
+        : JSON.stringify(toolCall.arguments);
+    return `✏️ ${path}`;
+  }
+
+  return `🔧 ${toolCall.name} ${JSON.stringify(toolCall.arguments)}`;
+}
+
+function formatAssistantText(
+  message: Extract<AgentMessage, { role: "assistant" }>,
+) {
+  const text = message.content
+    .filter(
+      (
+        block,
+      ): block is Extract<(typeof message.content)[number], { type: "text" }> =>
+        block.type === "text",
+    )
+    .map((block) => block.text)
+    .join("")
+    .trim();
+
+  return text || message.errorMessage;
 }
 
 main().catch((error) => {
