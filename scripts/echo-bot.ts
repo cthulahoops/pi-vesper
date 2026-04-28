@@ -10,6 +10,7 @@ type MatrixDetails = {
   home_server: string;
   user_id: string;
   access_token: string;
+  peer: string;
   device_id?: string;
 };
 
@@ -40,6 +41,10 @@ async function main() {
 
   const seen = new Set<string>();
 
+  function isPeer(userId: string | undefined) {
+    return userId === config.peer;
+  }
+
   async function maybeEcho(
     roomId: string,
     event: MessageEvent<MessageEventContent> & {
@@ -55,6 +60,10 @@ async function main() {
 
     if (!eventId || seen.has(eventId)) return;
     if (sender === config.user_id) return;
+    if (!isPeer(sender)) {
+      console.log("ignore.message.non_peer", { roomId, eventId, sender });
+      return;
+    }
 
     console.log("message", {
       roomId,
@@ -81,8 +90,14 @@ async function main() {
     await client.sendText(roomId, content.body);
   }
 
-  client.on("room.invite", async (roomId) => {
-    console.log("invite", { roomId });
+  client.on("room.invite", async (roomId, inviteEvent) => {
+    const sender = inviteEvent?.sender;
+    if (!isPeer(sender)) {
+      console.log("ignore.invite.non_peer", { roomId, sender });
+      return;
+    }
+
+    console.log("invite", { roomId, sender });
     await client.joinRoom(roomId);
     console.log("joined", roomId);
   });
