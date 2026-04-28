@@ -5,7 +5,6 @@ import {
   RustSdkCryptoStorageProvider,
   SimpleFsStorageProvider,
 } from "matrix-bot-sdk";
-import { StoreType as RustSdkCryptoStoreType } from "@matrix-org/matrix-sdk-crypto-nodejs";
 
 type MatrixDetails = {
   home_server: string;
@@ -21,9 +20,12 @@ async function main() {
     : `https://${config.home_server}`;
 
   const storage = new SimpleFsStorageProvider("storage/echo-bot.json");
+  const sqliteStoreType: ConstructorParameters<
+    typeof RustSdkCryptoStorageProvider
+  >[1] = 0;
   const cryptoStorage = new RustSdkCryptoStorageProvider(
     "storage/echo-bot-crypto",
-    RustSdkCryptoStoreType.Sqlite,
+    sqliteStoreType,
   );
   if (config.device_id) {
     await cryptoStorage.setDeviceId(config.device_id);

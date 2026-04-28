@@ -5,6 +5,7 @@
   "private": true,
   "scripts": {
     "postinstall": "node node_modules/@matrix-org/matrix-sdk-crypto-nodejs/download-lib.js && test ! -f node_modules/matrix-bot-sdk/node_modules/@matrix-org/matrix-sdk-crypto-nodejs/download-lib.js || node node_modules/matrix-bot-sdk/node_modules/@matrix-org/matrix-sdk-crypto-nodejs/download-lib.js",
+    "check": "bunx tsc --noEmit",
     "echo-bot": "bun scripts/echo-bot.ts"
   },
   "dependencies": {
