@@ -48,6 +48,110 @@ function getLatestAssistantText(messages: AgentMessage[]) {
   return undefined;
 }
 
+function getTextContent(
+  content: Array<{ type: string; text?: string; mimeType?: string }>,
+) {
+  const text = content
+    .map((block) =>
+      block.type === "text" && typeof block.text === "string" ? block.text : "",
+    )
+    .join("")
+    .trim();
+
+  if (text) return text;
+
+  const imageCount = content.filter((block) => block.type === "image").length;
+  if (imageCount > 0) {
+    return `[${imageCount} image${imageCount === 1 ? "" : "s"}]`;
+  }
+
+  return "";
+}
+
+function formatToolCall(
+  toolCall: Extract<
+    Extract<AgentMessage, { role: "assistant" }>["content"][number],
+    { type: "toolCall" }
+  >,
+) {
+  if (toolCall.name === "bash") {
+    const command =
+      typeof toolCall.arguments?.command === "string"
+        ? toolCall.arguments.command
+        : JSON.stringify(toolCall.arguments);
+    return `🔧 ${command}`;
+  }
+
+  if (toolCall.name === "read") {
+    const path =
+      typeof toolCall.arguments?.path === "string"
+        ? toolCall.arguments.path
+        : JSON.stringify(toolCall.arguments);
+    return `👀 ${path}`;
+  }
+
+  if (toolCall.name === "edit" || toolCall.name === "write") {
+    const path =
+      typeof toolCall.arguments?.path === "string"
+        ? toolCall.arguments.path
+        : JSON.stringify(toolCall.arguments);
+    return `✏️ ${path}`;
+  }
+
+  return `🔧 ${toolCall.name} ${JSON.stringify(toolCall.arguments)}`;
+}
+
+function formatConversationDelta(messages: AgentMessage[]) {
+  const outgoing: string[] = [];
+
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+
+    const textBlocks: string[] = [];
+
+    for (const block of message.content) {
+      if (block.type === "text") {
+        textBlocks.push(block.text);
+        continue;
+      }
+
+      if (block.type === "toolCall") {
+        const text = textBlocks.join("").trim();
+        if (text) {
+          outgoing.push(text);
+          textBlocks.length = 0;
+        }
+        outgoing.push(formatToolCall(block));
+      }
+    }
+
+    const text = textBlocks.join("").trim();
+    if (text) outgoing.push(text);
+    else if (!message.content.length && message.errorMessage) {
+      outgoing.push(message.errorMessage);
+    }
+  }
+
+  return outgoing;
+}
+
+function formatAssistantText(
+  message: Extract<AgentMessage, { role: "assistant" }>,
+) {
+  const text = message.content
+    .filter(
+      (
+        block,
+      ): block is Extract<(typeof message.content)[number], { type: "text" }> =>
+        block.type === "text",
+    )
+    .map((block) => block.text)
+    .join("")
+    .trim();
+
+  return text || message.errorMessage;
+}
+
 async function main() {
   const config = (await Bun.file(".matrix-details").json()) as MatrixDetails;
   const homeserverUrl = config.home_server.startsWith("http")
@@ -137,10 +241,6 @@ async function main() {
       body: content?.body,
     });
 
-    const joined = await client.getJoinedRoomMembers(roomId);
-
-    console.log("room", { roomId, joined: joined.length });
-
     seen.add(eventId);
 
     const currentResponse = responseQueue.then(async () => {
@@ -151,17 +251,40 @@ async function main() {
         model: agentModelId,
       });
 
-      await session.prompt(content.body);
-      const response =
-        getLatestAssistantText(session.state.messages) ??
-        "Sorry, I couldn't come up with a response.";
+      const startIndex = session.state.messages.length;
+      let sendQueue = Promise.resolve();
 
-      console.log("agent.response", {
-        roomId,
-        eventId,
-        response,
+      const unsubscribe = session.subscribe((agentEvent) => {
+        if (agentEvent.type === "tool_execution_start") {
+          const response = formatToolCall({
+            type: "toolCall",
+            id: agentEvent.toolCallId,
+            name: agentEvent.toolName,
+            arguments: agentEvent.args,
+          });
+          sendQueue = sendQueue.then(async () => {
+            await client.sendText(roomId, response);
+          });
+          return;
+        }
+
+        if (agentEvent.type !== "message_end") return;
+        if (agentEvent.message.role !== "assistant") return;
+
+        const response = formatAssistantText(agentEvent.message);
+        if (!response) return;
+
+        sendQueue = sendQueue.then(async () => {
+          await client.sendText(roomId, response);
+        });
       });
-      await client.sendText(roomId, response);
+
+      try {
+        await session.prompt(content.body);
+        await sendQueue;
+      } finally {
+        unsubscribe();
+      }
     });
 
     responseQueue = currentResponse.catch((error) => {
