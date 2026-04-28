@@ -23,49 +23,26 @@ type MatrixDetails = {
   device_id?: string;
 };
 
-function getLatestAssistantText(messages: AgentMessage[]) {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (!message || message.role !== "assistant") continue;
+type TaskQueue<T> = {
+  push(item: T): Promise<void>;
+  drain(): Promise<void>;
+};
 
-    const text = message.content
-      .filter(
-        (
-          block,
-        ): block is Extract<
-          (typeof message.content)[number],
-          { type: "text" }
-        > => block.type === "text",
-      )
-      .map((block) => block.text)
-      .join("")
-      .trim();
+type AsyncTask = () => Promise<void>;
 
-    if (text) return text;
-    if (message.errorMessage) return message.errorMessage;
-  }
+function createTaskQueue<T>(worker: (item: T) => Promise<void>): TaskQueue<T> {
+  let tail: Promise<void> = Promise.resolve();
 
-  return undefined;
-}
+  return {
+    push(item: T): Promise<void> {
+      tail = tail.then(() => worker(item));
+      return tail;
+    },
 
-function getTextContent(
-  content: Array<{ type: string; text?: string; mimeType?: string }>,
-) {
-  const text = content
-    .map((block) =>
-      block.type === "text" && typeof block.text === "string" ? block.text : "",
-    )
-    .join("")
-    .trim();
-
-  if (text) return text;
-
-  const imageCount = content.filter((block) => block.type === "image").length;
-  if (imageCount > 0) {
-    return `[${imageCount} image${imageCount === 1 ? "" : "s"}]`;
-  }
-
-  return "";
+    drain(): Promise<void> {
+      return tail;
+    },
+  };
 }
 
 function formatToolCall(
@@ -99,40 +76,6 @@ function formatToolCall(
   }
 
   return `🔧 ${toolCall.name} ${JSON.stringify(toolCall.arguments)}`;
-}
-
-function formatConversationDelta(messages: AgentMessage[]) {
-  const outgoing: string[] = [];
-
-  for (const message of messages) {
-    if (message.role !== "assistant") continue;
-
-    const textBlocks: string[] = [];
-
-    for (const block of message.content) {
-      if (block.type === "text") {
-        textBlocks.push(block.text);
-        continue;
-      }
-
-      if (block.type === "toolCall") {
-        const text = textBlocks.join("").trim();
-        if (text) {
-          outgoing.push(text);
-          textBlocks.length = 0;
-        }
-        outgoing.push(formatToolCall(block));
-      }
-    }
-
-    const text = textBlocks.join("").trim();
-    if (text) outgoing.push(text);
-    else if (!message.content.length && message.errorMessage) {
-      outgoing.push(message.errorMessage);
-    }
-  }
-
-  return outgoing;
 }
 
 function formatAssistantText(
@@ -195,7 +138,10 @@ async function main() {
     sessionManager: SessionManager.inMemory(),
   });
 
-  let responseQueue = Promise.resolve();
+  const agentTurns = createTaskQueue<AsyncTask>(async (task) => {
+    await task();
+  });
+
   if (config.device_id) {
     await cryptoStorage.setDeviceId(config.device_id);
   }
@@ -243,7 +189,7 @@ async function main() {
 
     seen.add(eventId);
 
-    const currentResponse = responseQueue.then(async () => {
+    await agentTurns.push(async () => {
       console.log("agent.prompt", {
         roomId,
         eventId,
@@ -251,8 +197,9 @@ async function main() {
         model: agentModelId,
       });
 
-      const startIndex = session.state.messages.length;
-      let sendQueue = Promise.resolve();
+      const sendQueue = createTaskQueue<string>(async (response) => {
+        await client.sendText(roomId, response);
+      });
 
       const unsubscribe = session.subscribe((agentEvent) => {
         if (agentEvent.type === "tool_execution_start") {
@@ -262,9 +209,7 @@ async function main() {
             name: agentEvent.toolName,
             arguments: agentEvent.args,
           });
-          sendQueue = sendQueue.then(async () => {
-            await client.sendText(roomId, response);
-          });
+          sendQueue.push(response);
           return;
         }
 
@@ -274,24 +219,16 @@ async function main() {
         const response = formatAssistantText(agentEvent.message);
         if (!response) return;
 
-        sendQueue = sendQueue.then(async () => {
-          await client.sendText(roomId, response);
-        });
+        void sendQueue.push(response);
       });
 
       try {
         await session.prompt(content.body);
-        await sendQueue;
+        await sendQueue.drain();
       } finally {
         unsubscribe();
       }
     });
-
-    responseQueue = currentResponse.catch((error) => {
-      console.error("agent.error", error);
-    });
-
-    await currentResponse;
   }
 
   client.on("room.invite", async (roomId, inviteEvent) => {
