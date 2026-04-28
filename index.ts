@@ -6,6 +6,7 @@ import {
   getAgentDir,
   ModelRegistry,
   SessionManager,
+  type AgentSession,
 } from "@mariozechner/pi-coding-agent";
 import {
   MatrixClient,
@@ -31,62 +32,13 @@ type TaskQueue<T> = {
 type AsyncTask = () => Promise<void>;
 
 async function main() {
-  const config = (await Bun.file(".matrix-details").json()) as MatrixDetails;
-  const homeserverUrl = config.home_server.startsWith("http")
-    ? config.home_server
-    : `https://${config.home_server}`;
-
-  const storage = new SimpleFsStorageProvider("storage/echo-bot.json");
-  const sqliteStoreType: ConstructorParameters<
-    typeof RustSdkCryptoStorageProvider
-  >[1] = 0;
-  const cryptoStorage = new RustSdkCryptoStorageProvider(
-    "storage/echo-bot-crypto",
-    sqliteStoreType,
-  );
-
-  const agentProvider = "openai-codex";
-  const agentModelId = "gpt-5.4-mini";
-
-  const authStorage = AuthStorage.create();
-  const modelRegistry = ModelRegistry.create(authStorage);
-  const agentModel = modelRegistry.find(agentProvider, agentModelId);
-  if (!agentModel) {
-    throw new Error(
-      `Unknown agent model: provider=${agentProvider} model=${agentModelId}`,
-    );
-  }
-
-  const resourceLoader = new DefaultResourceLoader({
-    cwd: process.cwd(),
-    agentDir: getAgentDir(),
-    systemPromptOverride: () => "Reply helpfully and concisely in plain text.",
-    appendSystemPromptOverride: () => [],
-  });
-  await resourceLoader.reload();
-
-  const { session } = await createAgentSession({
-    authStorage,
-    modelRegistry,
-    model: agentModel,
-    resourceLoader,
-    sessionManager: SessionManager.inMemory(),
-  });
+  const config = await readConfigFile(".matrix-details");
+  const client = await createMatrixClient(config);
+  const session = await createAgentBotSession("openai-codex", "gpt-5.4-mini");
 
   const agentTurns = createTaskQueue<AsyncTask>(async (task) => {
     await task();
   });
-
-  if (config.device_id) {
-    await cryptoStorage.setDeviceId(config.device_id);
-  }
-
-  const client = new MatrixClient(
-    homeserverUrl,
-    config.access_token,
-    storage,
-    cryptoStorage,
-  );
 
   const seen = new Set<string>();
 
@@ -128,8 +80,6 @@ async function main() {
       console.log("agent.prompt", {
         roomId,
         eventId,
-        provider: agentProvider,
-        model: agentModelId,
       });
 
       const sendQueue = createTaskQueue<string>(async (response) => {
@@ -144,7 +94,7 @@ async function main() {
             name: agentEvent.toolName,
             arguments: agentEvent.args,
           });
-          sendQueue.push(response);
+          void sendQueue.push(response);
           return;
         }
 
@@ -216,11 +166,6 @@ async function main() {
     configuredDeviceId: config.device_id,
   });
 
-  console.log("agent", {
-    provider: agentProvider,
-    model: agentModelId,
-  });
-
   console.log(`Agent bot ready as ${config.user_id}`);
   for (const roomId of await client.getJoinedRooms()) {
     const joined = await client.getJoinedRoomMembers(roomId);
@@ -229,6 +174,71 @@ async function main() {
       joined: joined.length,
     });
   }
+}
+
+async function readConfigFile(configFile: string): Promise<MatrixDetails> {
+  return await Bun.file(configFile).json();
+}
+
+async function createMatrixClient(
+  config: MatrixDetails,
+): Promise<MatrixClient> {
+  const homeserverUrl = config.home_server.startsWith("http")
+    ? config.home_server
+    : `https://${config.home_server}`;
+
+  const storage = new SimpleFsStorageProvider("storage/echo-bot.json");
+  const sqliteStoreType: ConstructorParameters<
+    typeof RustSdkCryptoStorageProvider
+  >[1] = 0;
+  const cryptoStorage = new RustSdkCryptoStorageProvider(
+    "storage/echo-bot-crypto",
+    sqliteStoreType,
+  );
+
+  if (config.device_id) {
+    await cryptoStorage.setDeviceId(config.device_id);
+  }
+
+  return new MatrixClient(
+    homeserverUrl,
+    config.access_token,
+    storage,
+    cryptoStorage,
+  );
+}
+
+async function createAgentBotSession(
+  agentProvider: string,
+  agentModelId: string,
+): Promise<AgentSession> {
+  const authStorage = AuthStorage.create();
+  const modelRegistry = ModelRegistry.create(authStorage);
+  const agentModel = modelRegistry.find(agentProvider, agentModelId);
+  if (!agentModel) {
+    throw new Error(
+      `Unknown agent model: provider=${agentProvider} model=${agentModelId}`,
+    );
+  }
+
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: process.cwd(),
+    agentDir: getAgentDir(),
+    systemPromptOverride: () => "Reply helpfully and concisely in plain text.",
+    appendSystemPromptOverride: () => [],
+  });
+
+  await resourceLoader.reload();
+
+  const { session } = await createAgentSession({
+    authStorage,
+    modelRegistry,
+    model: agentModel,
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(),
+  });
+
+  return session;
 }
 
 function createTaskQueue<T>(worker: (item: T) => Promise<void>): TaskQueue<T> {
