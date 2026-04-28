@@ -9,6 +9,9 @@
     "echo-bot": "bun scripts/echo-bot.ts"
   },
   "dependencies": {
+    "@mariozechner/pi-agent-core": "^0.70.5",
+    "@mariozechner/pi-ai": "^0.70.5",
+    "@mariozechner/pi-coding-agent": "^0.70.5",
     "@matrix-org/matrix-sdk-crypto-nodejs": "^0.5.1",
     "matrix-bot-sdk": "^0.8.0",
     "matrix-js-sdk": "^41.3.0"

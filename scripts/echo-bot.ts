@@ -1,3 +1,12 @@
+import type { AgentMessage } from "@mariozechner/pi-agent-core";
+import {
+  AuthStorage,
+  createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
+  ModelRegistry,
+  SessionManager,
+} from "@mariozechner/pi-coding-agent";
 import {
   MatrixClient,
   MessageEvent,
@@ -14,6 +23,31 @@ type MatrixDetails = {
   device_id?: string;
 };
 
+function getLatestAssistantText(messages: AgentMessage[]) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (!message || message.role !== "assistant") continue;
+
+    const text = message.content
+      .filter(
+        (
+          block,
+        ): block is Extract<
+          (typeof message.content)[number],
+          { type: "text" }
+        > => block.type === "text",
+      )
+      .map((block) => block.text)
+      .join("")
+      .trim();
+
+    if (text) return text;
+    if (message.errorMessage) return message.errorMessage;
+  }
+
+  return undefined;
+}
+
 async function main() {
   const config = (await Bun.file(".matrix-details").json()) as MatrixDetails;
   const homeserverUrl = config.home_server.startsWith("http")
@@ -28,6 +62,36 @@ async function main() {
     "storage/echo-bot-crypto",
     sqliteStoreType,
   );
+
+  const agentProvider = "openai-codex";
+  const agentModelId = "gpt-5.4-mini";
+
+  const authStorage = AuthStorage.create();
+  const modelRegistry = ModelRegistry.create(authStorage);
+  const agentModel = modelRegistry.find(agentProvider, agentModelId);
+  if (!agentModel) {
+    throw new Error(
+      `Unknown agent model: provider=${agentProvider} model=${agentModelId}`,
+    );
+  }
+
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: process.cwd(),
+    agentDir: getAgentDir(),
+    systemPromptOverride: () => "Reply helpfully and concisely in plain text.",
+    appendSystemPromptOverride: () => [],
+  });
+  await resourceLoader.reload();
+
+  const { session } = await createAgentSession({
+    authStorage,
+    modelRegistry,
+    model: agentModel,
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(),
+  });
+
+  let responseQueue = Promise.resolve();
   if (config.device_id) {
     await cryptoStorage.setDeviceId(config.device_id);
   }
@@ -45,7 +109,7 @@ async function main() {
     return userId === config.peer;
   }
 
-  async function maybeEcho(
+  async function maybeRespond(
     roomId: string,
     event: MessageEvent<MessageEventContent> & {
       event_id?: string;
@@ -87,7 +151,33 @@ async function main() {
     }
 
     seen.add(eventId);
-    await client.sendText(roomId, content.body);
+
+    const currentResponse = responseQueue.then(async () => {
+      console.log("agent.prompt", {
+        roomId,
+        eventId,
+        provider: agentProvider,
+        model: agentModelId,
+      });
+
+      await session.prompt(content.body);
+      const response =
+        getLatestAssistantText(session.state.messages) ??
+        "Sorry, I couldn't come up with a response.";
+
+      console.log("agent.response", {
+        roomId,
+        eventId,
+        response,
+      });
+      await client.sendText(roomId, response);
+    });
+
+    responseQueue = currentResponse.catch((error) => {
+      console.error("agent.error", error);
+    });
+
+    await currentResponse;
   }
 
   client.on("room.invite", async (roomId, inviteEvent) => {
@@ -165,7 +255,14 @@ async function main() {
         msgtype: event.content?.msgtype,
         body: event.content?.body,
       });
-      void maybeEcho(roomId, event);
+      void maybeRespond(roomId, event).catch(async (error) => {
+        console.error("message.error", error);
+        try {
+          await client.sendText(roomId, "Sorry, something went wrong.");
+        } catch (sendError) {
+          console.error("message.error.send_failed", sendError);
+        }
+      });
     },
   );
 
@@ -178,7 +275,12 @@ async function main() {
     configuredDeviceId: config.device_id,
   });
 
-  console.log(`Echo bot ready as ${config.user_id}`);
+  console.log("agent", {
+    provider: agentProvider,
+    model: agentModelId,
+  });
+
+  console.log(`Agent bot ready as ${config.user_id}`);
   for (const roomId of await client.getJoinedRooms()) {
     const joined = await client.getJoinedRoomMembers(roomId);
     console.log("room", {
