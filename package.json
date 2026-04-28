@@ -1,0 +1,22 @@
+{
+  "name": "pi-vesper",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "postinstall": "node node_modules/@matrix-org/matrix-sdk-crypto-nodejs/download-lib.js && test ! -f node_modules/matrix-bot-sdk/node_modules/@matrix-org/matrix-sdk-crypto-nodejs/download-lib.js || node node_modules/matrix-bot-sdk/node_modules/@matrix-org/matrix-sdk-crypto-nodejs/download-lib.js",
+    "echo-bot": "bun scripts/echo-bot.ts"
+  },
+  "dependencies": {
+    "@matrix-org/matrix-sdk-crypto-nodejs": "^0.5.1",
+    "matrix-bot-sdk": "^0.8.0",
+    "matrix-js-sdk": "^41.3.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "tsx": "^4.20.6"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  }
+}
