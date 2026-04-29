@@ -7,9 +7,11 @@ import {
   ModelRegistry,
   SessionManager,
   type AgentSession,
+  type AgentSessionEvent,
 } from "@mariozechner/pi-coding-agent";
 import {
   MatrixClient,
+  MembershipEvent,
   MessageEvent,
   type MessageEventContent,
   RustSdkCryptoStorageProvider,
@@ -30,93 +32,29 @@ type TaskQueue<T> = {
 };
 
 type AsyncTask = () => Promise<void>;
+type MatrixMessageEvent = MessageEvent<MessageEventContent>;
+
+type UserMessage = {
+  roomId: string;
+  body: string;
+};
 
 async function main() {
   const config = await readConfigFile(".matrix-details");
   const client = await createMatrixClient(config);
   const session = await createAgentBotSession("openai-codex", "gpt-5.4-mini");
-
-  const agentTurns = createTaskQueue<AsyncTask>(async (task) => {
-    await task();
-  });
-
-  const seen = new Set<string>();
-
-  function isPeer(userId: string | undefined) {
-    return userId === config.peer;
-  }
-
-  async function maybeRespond(
-    roomId: string,
-    event: MessageEvent<MessageEventContent> & {
-      event_id?: string;
-      sender?: string;
-      content?: MessageEventContent;
-      type?: string;
-    },
-  ) {
-    const eventId = event.eventId ?? event.event_id;
-    const sender = event.sender;
-    const content = event.content;
-
-    if (!eventId || seen.has(eventId)) return;
-    if (sender === config.user_id) return;
-    if (!isPeer(sender)) {
-      console.log("ignore.message.non_peer", { roomId, eventId, sender });
-      return;
-    }
-
-    console.log("message", {
-      roomId,
-      eventId,
-      sender,
-      msgtype: content?.msgtype,
-      body: content?.body,
-    });
-
-    seen.add(eventId);
-
-    await agentTurns.push(async () => {
-      console.log("agent.prompt", {
-        roomId,
-        eventId,
-      });
-
-      const sendQueue = createTaskQueue<string>(async (response) => {
+  const userMessages = createTaskQueue<UserMessage>(
+    async ({ roomId, body }) => {
+      await handleUserMessage(session, body, async (response: string) => {
         await client.sendText(roomId, response);
       });
+    },
+  );
+  const seen = new Set<string>();
 
-      const unsubscribe = session.subscribe((agentEvent) => {
-        if (agentEvent.type === "tool_execution_start") {
-          const response = formatToolCall({
-            type: "toolCall",
-            id: agentEvent.toolCallId,
-            name: agentEvent.toolName,
-            arguments: agentEvent.args,
-          });
-          void sendQueue.push(response);
-          return;
-        }
+  const isPeer = (userId: string | undefined) => userId === config.peer;
 
-        if (agentEvent.type !== "message_end") return;
-        if (agentEvent.message.role !== "assistant") return;
-
-        const response = formatAssistantText(agentEvent.message);
-        if (!response) return;
-
-        void sendQueue.push(response);
-      });
-
-      try {
-        await session.prompt(content.body);
-        await sendQueue.drain();
-      } finally {
-        unsubscribe();
-      }
-    });
-  }
-
-  client.on("room.invite", async (roomId, inviteEvent) => {
+  client.on("room.invite", async (roomId: string, inviteEvent: MembershipEvent) => {
     const sender = inviteEvent?.sender;
     if (!isPeer(sender)) {
       console.log("ignore.invite.non_peer", { roomId, sender });
@@ -125,37 +63,44 @@ async function main() {
 
     console.log("invite", { roomId, sender });
     await client.joinRoom(roomId);
-    console.log("joined", roomId);
   });
 
-  client.on("room.join", async (roomId) => {
+  client.on("room.join", async (roomId: string) => {
     const joined = await client.getJoinedRoomMembers(roomId);
     console.log("room.join", { roomId, joined: joined.length });
   });
 
-  client.on(
-    "room.message",
-    (
-      roomId,
-      event: MessageEvent<MessageEventContent> & { event_id?: string },
-    ) => {
-      console.log("room.message", {
+  client.on("room.message", (roomId: string, event: MatrixMessageEvent) => {
+    const eventId = event.eventId;
+    const sender = event.sender;
+
+    if (!eventId || seen.has(eventId)) return;
+    if (sender === config.user_id) return;
+    if (!isPeer(sender)) {
+      console.log("ignore.message.non_peer", {
         roomId,
-        eventId: event.eventId ?? event.event_id,
-        sender: event.sender,
-        msgtype: event.content?.msgtype,
-        body: event.content?.body,
+        eventId,
+        sender,
       });
-      void maybeRespond(roomId, event).catch(async (error) => {
-        console.error("message.error", error);
-        try {
-          await client.sendText(roomId, "Sorry, something went wrong.");
-        } catch (sendError) {
-          console.error("message.error.send_failed", sendError);
-        }
+      return;
+    }
+
+    const messageType = event.messageType;
+    const textBody = event.textBody;
+    if (messageType !== "m.text" || !textBody) {
+      console.log("ignore.message.unsupported", {
+        roomId,
+        eventId,
+        sender,
+        messageType,
       });
-    },
-  );
+      return;
+    }
+
+    seen.add(eventId);
+
+    void userMessages.push({ roomId, body: textBody });
+  });
 
   await client.start();
 
@@ -169,10 +114,7 @@ async function main() {
   console.log(`Agent bot ready as ${config.user_id}`);
   for (const roomId of await client.getJoinedRooms()) {
     const joined = await client.getJoinedRoomMembers(roomId);
-    console.log("room", {
-      roomId,
-      joined: joined.length,
-    });
+    console.log("room", { roomId, joined: joined.length });
   }
 }
 
@@ -241,6 +183,28 @@ async function createAgentBotSession(
   return session;
 }
 
+async function handleUserMessage(
+  session: AgentSession,
+  content: string,
+  sendResponse: (response: string) => Promise<void>,
+) {
+  const sendQueue = createTaskQueue<string>(sendResponse);
+
+  const unsubscribe = session.subscribe((agentEvent) => {
+    const formattedMessage = formatAgentEvent(agentEvent);
+    if (formattedMessage) {
+      void sendQueue.push(formattedMessage);
+    }
+  });
+
+  try {
+    await session.prompt(content);
+    await sendQueue.drain();
+  } finally {
+    unsubscribe();
+  }
+}
+
 function createTaskQueue<T>(worker: (item: T) => Promise<void>): TaskQueue<T> {
   let tail: Promise<void> = Promise.resolve();
 
@@ -254,6 +218,22 @@ function createTaskQueue<T>(worker: (item: T) => Promise<void>): TaskQueue<T> {
       return tail;
     },
   };
+}
+
+function formatAgentEvent(agentEvent: AgentSessionEvent) {
+  if (agentEvent.type === "tool_execution_start") {
+    return formatToolCall({
+      type: "toolCall",
+      id: agentEvent.toolCallId,
+      name: agentEvent.toolName,
+      arguments: agentEvent.args,
+    });
+  }
+
+  if (agentEvent.type !== "message_end") return;
+  if (agentEvent.message.role !== "assistant") return;
+
+  return formatAssistantText(agentEvent.message);
 }
 
 function formatToolCall(
