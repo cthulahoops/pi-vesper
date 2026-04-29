@@ -12,7 +12,6 @@ import {
 import {
   MatrixClient,
   MembershipEvent,
-  MessageEvent,
   type MessageEventContent,
   RustSdkCryptoStorageProvider,
   SimpleFsStorageProvider,
@@ -31,8 +30,15 @@ type TaskQueue<T> = {
   drain(): Promise<void>;
 };
 
-type AsyncTask = () => Promise<void>;
-type MatrixMessageEvent = MessageEvent<MessageEventContent>;
+type RawMatrixRoomMessageEvent = {
+  type?: "m.room.message";
+  room_id?: string;
+  event_id?: string;
+  sender?: string;
+  origin_server_ts?: number;
+  unsigned?: Record<string, unknown>;
+  content?: Partial<MessageEventContent>;
+};
 
 type UserMessage = {
   roomId: string;
@@ -41,68 +47,100 @@ type UserMessage = {
 
 async function main() {
   const config = await readConfigFile(".matrix-details");
+  console.log("config.loaded", {
+    homeServer: config.home_server,
+    userId: config.user_id,
+    peer: config.peer,
+    hasDeviceId: Boolean(config.device_id),
+  });
+
   const client = await createMatrixClient(config);
+
   const session = await createAgentBotSession("openai-codex", "gpt-5.4-mini");
-  const userMessages = createTaskQueue<UserMessage>(
-    async ({ roomId, body }) => {
-      await handleUserMessage(session, body, async (response: string) => {
-        await client.sendText(roomId, response);
-      });
-    },
-  );
+  const userMessages = createTaskQueue<UserMessage>(async ({ roomId, body }) => {
+    await handleUserMessage(session, body, async (response: string) => {
+      console.log("message.send", { roomId, response });
+      await client.sendText(roomId, response);
+    });
+  });
   const seen = new Set<string>();
 
   const isPeer = (userId: string | undefined) => userId === config.peer;
 
-  client.on("room.invite", async (roomId: string, inviteEvent: MembershipEvent) => {
-    const sender = inviteEvent?.sender;
-    if (!isPeer(sender)) {
-      console.log("ignore.invite.non_peer", { roomId, sender });
-      return;
-    }
+  client.on(
+    "room.invite",
+    async (roomId: string, inviteEvent: MembershipEvent) => {
+      const sender = inviteEvent?.sender;
+      if (!isPeer(sender)) {
+        console.log("ignore.invite.non_peer", { roomId, sender });
+        return;
+      }
 
-    console.log("invite", { roomId, sender });
-    await client.joinRoom(roomId);
-  });
+      console.log("invite", { roomId, sender });
+      await client.joinRoom(roomId);
+    },
+  );
 
   client.on("room.join", async (roomId: string) => {
     const joined = await client.getJoinedRoomMembers(roomId);
     console.log("room.join", { roomId, joined: joined.length });
   });
 
-  client.on("room.message", (roomId: string, event: MatrixMessageEvent) => {
-    const eventId = event.eventId;
-    const sender = event.sender;
+  client.on(
+    "room.message",
+    (roomId: string, event: RawMatrixRoomMessageEvent) => {
+      const eventId = event.event_id;
+      const sender = event.sender;
+      const messageType = event.content?.msgtype;
+      const textBody = event.content?.body;
 
-    if (!eventId || seen.has(eventId)) return;
-    if (sender === config.user_id) return;
-    if (!isPeer(sender)) {
-      console.log("ignore.message.non_peer", {
-        roomId,
-        eventId,
-        sender,
-      });
-      return;
-    }
-
-    const messageType = event.messageType;
-    const textBody = event.textBody;
-    if (messageType !== "m.text" || !textBody) {
-      console.log("ignore.message.unsupported", {
+      console.log("room.message", {
         roomId,
         eventId,
         sender,
         messageType,
+        textBody,
       });
-      return;
-    }
 
-    seen.add(eventId);
+      if (!eventId) {
+        console.log("ignore.message.missing_event_id", { roomId, sender });
+        return;
+      }
+      if (seen.has(eventId)) {
+        console.log("ignore.message.seen", { roomId, eventId, sender });
+        return;
+      }
+      if (sender === config.user_id) {
+        console.log("ignore.message.self", { roomId, eventId, sender });
+        return;
+      }
+      if (!isPeer(sender)) {
+        console.log("ignore.message.non_peer", {
+          roomId,
+          eventId,
+          sender,
+        });
+        return;
+      }
 
-    void userMessages.push({ roomId, body: textBody });
-  });
+      if (messageType !== "m.text" || !textBody) {
+        console.log("ignore.message.unsupported", {
+          roomId,
+          eventId,
+          sender,
+          messageType,
+        });
+        return;
+      }
+
+      seen.add(eventId);
+
+      void userMessages.push({ roomId, body: textBody });
+    },
+  );
 
   await client.start();
+  console.log("matrix.client.started");
 
   const whoami = await client.getWhoAmI();
   console.log("whoami", {
