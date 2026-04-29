@@ -215,9 +215,13 @@ async function createAgentBotSession(
     modelRegistry,
     model: agentModel,
     resourceLoader,
-    sessionManager: SessionManager.inMemory(),
+    sessionManager: SessionManager.continueRecent(
+      process.cwd(),
+      "agent/sessions",
+    ),
   });
 
+  console.log("agent.session", { sessionFile: session.sessionFile });
   return session;
 }
 
