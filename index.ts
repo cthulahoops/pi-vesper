@@ -40,11 +40,6 @@ type RawMatrixRoomMessageEvent = {
   content?: Partial<MessageEventContent>;
 };
 
-type UserMessage = {
-  roomId: string;
-  body: string;
-};
-
 async function main() {
   const config = await readConfigFile(".matrix-details");
   console.log("config.loaded", {
@@ -55,15 +50,30 @@ async function main() {
   });
 
   const client = await createMatrixClient(config);
-
-  const session = await createAgentBotSession("openai-codex", "gpt-5.4-mini");
-  const userMessages = createTaskQueue<UserMessage>(async ({ roomId, body }) => {
-    await handleUserMessage(session, body, async (response: string) => {
-      console.log("message.send", { roomId, response });
-      await client.sendText(roomId, response);
-    });
-  });
   const seen = new Set<string>();
+  const roomMessageQueues = new Map<string, TaskQueue<string>>();
+
+  const getRoomMessageQueue = (roomId: string): TaskQueue<string> => {
+    const existingQueue = roomMessageQueues.get(roomId);
+    if (existingQueue) return existingQueue;
+
+    const sessionPromise = createAgentBotSession(
+      roomId,
+      "openai-codex",
+      "gpt-5.4-mini",
+    );
+
+    const queue = createTaskQueue<string>(async (body) => {
+      const session = await sessionPromise;
+      await handleUserMessage(session, body, async (response: string) => {
+        console.log("message.send", { roomId, response });
+        await client.sendText(roomId, response);
+      });
+    });
+
+    roomMessageQueues.set(roomId, queue);
+    return queue;
+  };
 
   const isPeer = (userId: string | undefined) => userId === config.peer;
 
@@ -135,7 +145,7 @@ async function main() {
 
       seen.add(eventId);
 
-      void userMessages.push({ roomId, body: textBody });
+      void getRoomMessageQueue(roomId).push(textBody);
     },
   );
 
@@ -188,7 +198,13 @@ async function createMatrixClient(
   );
 }
 
+function getRoomSessionDir(roomId: string): string {
+  const safeRoomId = Buffer.from(roomId).toString("base64url");
+  return `agent/sessions/rooms/room-${safeRoomId}`;
+}
+
 async function createAgentBotSession(
+  roomId: string,
   agentProvider: string,
   agentModelId: string,
 ): Promise<AgentSession> {
@@ -217,11 +233,15 @@ async function createAgentBotSession(
     resourceLoader,
     sessionManager: SessionManager.continueRecent(
       process.cwd(),
-      "agent/sessions",
+      getRoomSessionDir(roomId),
     ),
   });
 
-  console.log("agent.session", { sessionFile: session.sessionFile });
+  console.log("agent.session", {
+    roomId,
+    sessionFile: session.sessionFile,
+    sessionDir: getRoomSessionDir(roomId),
+  });
   return session;
 }
 
