@@ -58,6 +58,10 @@ type UserPrompt = {
   images?: ImageContent[];
 };
 
+type RoomSession = {
+  queue: TaskQueue<RawMatrixRoomMessageEvent>;
+};
+
 async function main() {
   const config = await readConfigFile(".matrix-details");
   console.log("config.loaded", {
@@ -69,22 +73,30 @@ async function main() {
 
   const client = await createMatrixClient(config);
   const seen = new Set<string>();
-  const roomMessageQueues = new Map<
-    string,
-    TaskQueue<RawMatrixRoomMessageEvent>
-  >();
+  const roomSessions = new Map<string, RoomSession>();
 
-  const getRoomMessageQueue = (
-    roomId: string,
-  ): TaskQueue<RawMatrixRoomMessageEvent> => {
-    const existingQueue = roomMessageQueues.get(roomId);
-    if (existingQueue) return existingQueue;
+  const getRoomSession = (roomId: string): RoomSession => {
+    const existingSession = roomSessions.get(roomId);
+    if (existingSession) return existingSession;
 
     const sessionPromise = createAgentBotSession(
       roomId,
       "openai-codex",
       "gpt-5.4-mini",
     );
+    const sendQueue = createTaskQueue<string>(async (response: string) => {
+      console.log("message.send", { roomId, response });
+      await client.sendText(roomId, response);
+    });
+
+    void sessionPromise.then((session) => {
+      session.subscribe((agentEvent) => {
+        const formattedMessage = formatAgentEvent(agentEvent);
+        if (formattedMessage) {
+          void sendQueue.push(formattedMessage);
+        }
+      });
+    });
 
     const queue = createTaskQueue<RawMatrixRoomMessageEvent>(async (event) => {
       const prompt = await createPromptFromMessage(client, event);
@@ -99,14 +111,15 @@ async function main() {
       }
 
       const session = await sessionPromise;
-      await handleUserMessage(session, prompt, async (response: string) => {
-        console.log("message.send", { roomId, response });
-        await client.sendText(roomId, response);
+      await session.prompt(prompt.text, {
+        images: prompt.images,
+        streamingBehavior: "followUp",
       });
     });
 
-    roomMessageQueues.set(roomId, queue);
-    return queue;
+    const roomSession = { queue };
+    roomSessions.set(roomId, roomSession);
+    return roomSession;
   };
 
   const isPeer = (userId: string | undefined) => userId === config.peer;
@@ -172,7 +185,7 @@ async function main() {
 
       seen.add(eventId);
 
-      void getRoomMessageQueue(roomId).push(event);
+      void getRoomSession(roomId).queue.push(event);
     },
   );
 
@@ -386,30 +399,6 @@ async function downloadImageFromMessage(
     hasFile: Boolean(content?.file?.url),
   });
   return;
-}
-
-async function handleUserMessage(
-  session: AgentSession,
-  prompt: UserPrompt,
-  sendResponse: (response: string) => Promise<void>,
-) {
-  const sendQueue = createTaskQueue<string>(sendResponse);
-
-  const unsubscribe = session.subscribe((agentEvent) => {
-    const formattedMessage = formatAgentEvent(agentEvent);
-    if (formattedMessage) {
-      void sendQueue.push(formattedMessage);
-    }
-  });
-
-  try {
-    await session.prompt(prompt.text, {
-      images: prompt.images,
-    });
-    await sendQueue.drain();
-  } finally {
-    unsubscribe();
-  }
 }
 
 function createTaskQueue<T>(worker: (item: T) => Promise<void>): TaskQueue<T> {
