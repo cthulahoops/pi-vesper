@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
+import type { ImageContent } from "@mariozechner/pi-ai";
 import {
   AuthStorage,
   createAgentSession,
@@ -15,6 +16,7 @@ import {
   type MessageEventContent,
   RustSdkCryptoStorageProvider,
   SimpleFsStorageProvider,
+  type EncryptedFile,
 } from "matrix-bot-sdk";
 
 type MatrixDetails = {
@@ -30,6 +32,17 @@ type TaskQueue<T> = {
   drain(): Promise<void>;
 };
 
+type RawMatrixMessageContent = Partial<MessageEventContent> & {
+  url?: string;
+  info?: {
+    mimetype?: string;
+  };
+  file?: {
+    url?: string;
+    mimetype?: string;
+  };
+};
+
 type RawMatrixRoomMessageEvent = {
   type?: "m.room.message";
   room_id?: string;
@@ -37,7 +50,12 @@ type RawMatrixRoomMessageEvent = {
   sender?: string;
   origin_server_ts?: number;
   unsigned?: Record<string, unknown>;
-  content?: Partial<MessageEventContent>;
+  content?: RawMatrixMessageContent;
+};
+
+type UserPrompt = {
+  text: string;
+  images?: ImageContent[];
 };
 
 async function main() {
@@ -51,9 +69,14 @@ async function main() {
 
   const client = await createMatrixClient(config);
   const seen = new Set<string>();
-  const roomMessageQueues = new Map<string, TaskQueue<string>>();
+  const roomMessageQueues = new Map<
+    string,
+    TaskQueue<RawMatrixRoomMessageEvent>
+  >();
 
-  const getRoomMessageQueue = (roomId: string): TaskQueue<string> => {
+  const getRoomMessageQueue = (
+    roomId: string,
+  ): TaskQueue<RawMatrixRoomMessageEvent> => {
     const existingQueue = roomMessageQueues.get(roomId);
     if (existingQueue) return existingQueue;
 
@@ -63,9 +86,20 @@ async function main() {
       "gpt-5.4-mini",
     );
 
-    const queue = createTaskQueue<string>(async (body) => {
+    const queue = createTaskQueue<RawMatrixRoomMessageEvent>(async (event) => {
+      const prompt = await createPromptFromMessage(client, event);
+      if (!prompt) {
+        console.log("ignore.message.unparsable", {
+          roomId,
+          eventId: event.event_id,
+          sender: event.sender,
+          messageType: event.content?.msgtype,
+        });
+        return;
+      }
+
       const session = await sessionPromise;
-      await handleUserMessage(session, body, async (response: string) => {
+      await handleUserMessage(session, prompt, async (response: string) => {
         console.log("message.send", { roomId, response });
         await client.sendText(roomId, response);
       });
@@ -98,7 +132,7 @@ async function main() {
 
   client.on(
     "room.message",
-    (roomId: string, event: RawMatrixRoomMessageEvent) => {
+    async (roomId: string, event: RawMatrixRoomMessageEvent) => {
       const eventId = event.event_id;
       const sender = event.sender;
       const messageType = event.content?.msgtype;
@@ -110,6 +144,9 @@ async function main() {
         sender,
         messageType,
         textBody,
+        hasUrl: Boolean(event.content?.url),
+        hasFile: Boolean(event.content?.file),
+        mimeType: event.content?.info?.mimetype,
       });
 
       if (!eventId) {
@@ -133,19 +170,9 @@ async function main() {
         return;
       }
 
-      if (messageType !== "m.text" || !textBody) {
-        console.log("ignore.message.unsupported", {
-          roomId,
-          eventId,
-          sender,
-          messageType,
-        });
-        return;
-      }
-
       seen.add(eventId);
 
-      void getRoomMessageQueue(roomId).push(textBody);
+      void getRoomMessageQueue(roomId).push(event);
     },
   );
 
@@ -245,9 +272,125 @@ async function createAgentBotSession(
   return session;
 }
 
+async function createPromptFromMessage(
+  client: MatrixClient,
+  event: RawMatrixRoomMessageEvent,
+): Promise<UserPrompt | undefined> {
+  const messageType = event.content?.msgtype;
+  const textBody = event.content?.body?.trim();
+
+  switch (messageType) {
+    case "m.text":
+      return textBody ? { text: textBody } : undefined;
+
+    case "m.image":
+      return createImagePromptFromMessage(client, event.content, textBody);
+
+    default:
+      return;
+  }
+}
+
+async function createImagePromptFromMessage(
+  client: MatrixClient,
+  content: RawMatrixMessageContent | undefined,
+  textBody: string | undefined,
+): Promise<UserPrompt | undefined> {
+  const image = await downloadImageFromMessage(client, content);
+  if (!image) {
+    return;
+  }
+
+  if (!image.mimeType.startsWith("image/")) {
+    console.log("ignore.message.image.non_image_media", {
+      mimeType: image.mimeType,
+    });
+    return;
+  }
+
+  console.log("message.image.ready", {
+    mimeType: image.mimeType,
+    bytes: image.data.length,
+    hasBody: Boolean(textBody),
+  });
+
+  return {
+    text: textBody ?? "",
+    images: [
+      {
+        type: "image",
+        data: image.data.toString("base64"),
+        mimeType: image.mimeType,
+      },
+    ],
+  };
+}
+
+async function downloadImageFromMessage(
+  client: MatrixClient,
+  content: RawMatrixMessageContent | undefined,
+): Promise<{ data: Buffer; mimeType: string } | undefined> {
+  const mimeType = content?.info?.mimetype;
+
+  if (content?.file?.url) {
+    console.log("message.image.download.encrypted", {
+      mimeType,
+      mxcUrl: content.file.url,
+    });
+
+    const encryptedFile: EncryptedFile = content.file as EncryptedFile;
+    const download = await client.downloadContent(encryptedFile.url);
+    const data = await client.crypto.decryptMedia({
+      ...encryptedFile,
+      url: encryptedFile.url,
+    });
+    const resolvedMimeType = mimeType ?? download.contentType;
+
+    if (!resolvedMimeType) {
+      console.log("ignore.message.image.missing_mime_type", {
+        mxcUrl: content.file.url,
+      });
+      return;
+    }
+
+    return {
+      data,
+      mimeType: resolvedMimeType,
+    };
+  }
+
+  if (content?.url) {
+    console.log("message.image.download.unencrypted", {
+      mimeType,
+      mxcUrl: content.url,
+    });
+
+    const download = await client.downloadContent(content.url);
+    const resolvedMimeType = mimeType ?? download.contentType;
+
+    if (!resolvedMimeType) {
+      console.log("ignore.message.image.missing_mime_type", {
+        mxcUrl: content.url,
+      });
+      return;
+    }
+
+    return {
+      data: download.data,
+      mimeType: resolvedMimeType,
+    };
+  }
+
+  console.log("ignore.message.image.missing_media_reference", {
+    hasUrl: Boolean(content?.url),
+    hasFile: Boolean(content?.file?.url),
+  });
+  return;
+}
+
 async function handleUserMessage(
   session: AgentSession,
-  content: string,
+  prompt: UserPrompt,
   sendResponse: (response: string) => Promise<void>,
 ) {
   const sendQueue = createTaskQueue<string>(sendResponse);
@@ -260,7 +403,9 @@ async function handleUserMessage(
   });
 
   try {
-    await session.prompt(content);
+    await session.prompt(prompt.text, {
+      images: prompt.images,
+    });
     await sendQueue.drain();
   } finally {
     unsubscribe();
