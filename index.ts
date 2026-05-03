@@ -60,6 +60,8 @@ type UserPrompt = {
 
 type RoomSession = {
   queue: TaskQueue<RawMatrixRoomMessageEvent>;
+  getSession(): Promise<AgentSession>;
+  resetSession(): Promise<AgentSession>;
 };
 
 async function main() {
@@ -79,24 +81,52 @@ async function main() {
     const existingSession = roomSessions.get(roomId);
     if (existingSession) return existingSession;
 
-    const sessionPromise = createAgentBotSession(
+    let sessionPromise = createAgentBotSession(
       roomId,
       "openai-codex",
       "gpt-5.4-mini",
+      "continue",
     );
     const sendQueue = createTaskQueue<string>(async (response: string) => {
       console.log("message.send", { roomId, response });
       await client.sendText(roomId, response);
     });
 
-    void sessionPromise.then((session) => {
-      session.subscribe((agentEvent) => {
+    let unsubscribeSessionEvents: (() => void) | undefined;
+
+    const bindSession = (session: AgentSession) => {
+      unsubscribeSessionEvents?.();
+      unsubscribeSessionEvents = session.subscribe((agentEvent) => {
         const formattedMessage = formatAgentEvent(agentEvent);
         if (formattedMessage) {
           void sendQueue.push(formattedMessage);
         }
       });
-    });
+    };
+
+    const startNewSession = async (): Promise<AgentSession> => {
+      const previousSession = await sessionPromise;
+
+      if (previousSession.isStreaming) {
+        console.log("agent.session.abort_for_new", { roomId });
+        await previousSession.abort();
+      }
+
+      sessionPromise = createAgentBotSession(
+        roomId,
+        "openai-codex",
+        "gpt-5.4-mini",
+        "new",
+      );
+
+      const session = await sessionPromise;
+      bindSession(session);
+      previousSession.dispose();
+
+      return session;
+    };
+
+    void sessionPromise.then(bindSession);
 
     const queue = createTaskQueue<RawMatrixRoomMessageEvent>(async (event) => {
       const prompt = await createPromptFromMessage(client, event);
@@ -110,6 +140,12 @@ async function main() {
         return;
       }
 
+      if (isNewSessionCommand(prompt)) {
+        const newSession = await startNewSession();
+        await sendQueue.push(`Started a new session (${newSession.sessionId}).`);
+        return;
+      }
+
       const session = await sessionPromise;
       await session.prompt(prompt.text, {
         images: prompt.images,
@@ -117,7 +153,11 @@ async function main() {
       });
     });
 
-    const roomSession = { queue };
+    const roomSession = {
+      queue,
+      getSession: () => sessionPromise,
+      resetSession: () => startNewSession(),
+    };
     roomSessions.set(roomId, roomSession);
     return roomSession;
   };
@@ -247,6 +287,7 @@ async function createAgentBotSession(
   roomId: string,
   agentProvider: string,
   agentModelId: string,
+  mode: "continue" | "new",
 ): Promise<AgentSession> {
   const authStorage = AuthStorage.create();
   const modelRegistry = ModelRegistry.create(authStorage);
@@ -266,19 +307,22 @@ async function createAgentBotSession(
 
   await resourceLoader.reload();
 
+  const sessionManager =
+    mode === "new"
+      ? SessionManager.create(process.cwd(), getRoomSessionDir(roomId))
+      : SessionManager.continueRecent(process.cwd(), getRoomSessionDir(roomId));
+
   const { session } = await createAgentSession({
     authStorage,
     modelRegistry,
     model: agentModel,
     resourceLoader,
-    sessionManager: SessionManager.continueRecent(
-      process.cwd(),
-      getRoomSessionDir(roomId),
-    ),
+    sessionManager,
   });
 
   console.log("agent.session", {
     roomId,
+    mode,
     sessionFile: session.sessionFile,
     sessionDir: getRoomSessionDir(roomId),
   });
@@ -302,6 +346,10 @@ async function createPromptFromMessage(
     default:
       return;
   }
+}
+
+function isNewSessionCommand(prompt: UserPrompt): boolean {
+  return !prompt.images?.length && prompt.text.trim() === "/new";
 }
 
 async function createImagePromptFromMessage(
